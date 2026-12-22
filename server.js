@@ -15,7 +15,7 @@ async function me(pathname, ttl = 15000) {
   const res = await fetch(BASE + pathname, { headers, signal: AbortSignal.timeout(12000) });
   const raw = await res.text();
   if (!res.ok) {
-    const detail = raw.slice(0, 1200).replace(/\\s+/g, " ").trim();
+    const detail = raw.slice(0, 1200).replace(/\s+/g, " ").trim();
     console.error("Magic Eden API error", res.status, pathname, detail);
     throw new Error("Magic Eden API " + res.status + " for " + pathname + (detail ? " — " + detail : ""));
   }
