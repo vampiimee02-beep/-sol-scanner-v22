@@ -64,12 +64,18 @@ app.get("/api/collections", async (req,res) => {
   } catch(e) { res.status(502).json({error:e.message}); }
 });
 
-app.get("/api/new-collections", async (req,res) => {
+app.get("/api/new-collections", async (_req,res) => {
   try {
-    const offset = Math.max(0, Number(req.query.offset)||0);
-    const limit = Math.min(500, Math.max(1, Number(req.query.limit)||100));
-    const data = await me("/launchpad/collections?offset="+offset+"&limit="+limit, 30000);
-    res.json({ items: asArray(data).filter(x => !x.chainId || x.chainId === "solana") });
+    // Upcoming and last-30-day Solana launches only. Directory route remains unchanged.
+    const data = await me("/launchpad/collections?offset=0&limit=500", 30000);
+    const cutoff = Date.now() - 30*24*60*60*1000;
+    const items = asArray(data)
+      .filter(x => x && x.chainId === "solana" && x.launchDatetime)
+      .map(x => ({...x, _launchTs:Date.parse(x.launchDatetime)}))
+      .filter(x => Number.isFinite(x._launchTs) && x._launchTs >= cutoff)
+      .sort((a,b) => b._launchTs - a._launchTs)
+      .map(({_launchTs,...x}) => x);
+    res.json({items, windowDays:30, count:items.length, sort:"launchDatetime_desc"});
   } catch(e) { res.status(502).json({error:e.message}); }
 });
 
