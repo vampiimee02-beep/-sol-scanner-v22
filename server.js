@@ -25,18 +25,15 @@ async function me(pathname, ttl = 15000) {
   return data;
 }
 
-async function quicknode(method, params) {
-  const endpoint = process.env.QUICKNODE_RPC_URL;
-  if (!endpoint) throw new Error("QuickNode endpoint not configured");
-  const headers = { "content-type": "application/json" };
-  if (process.env.QUICKNODE_RPC_TOKEN) headers["x-token"] = process.env.QUICKNODE_RPC_TOKEN;
+async function solanaRpc(method, params) {
+  const endpoint = process.env.SOLANA_RPC_URL || "https://api.mainnet.solana.com";
   const res = await fetch(endpoint, {
-    method: "POST", headers,
+    method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: "sol-scanner-v2", method, params }),
     signal: AbortSignal.timeout(20000)
   });
   const body = await res.json();
-  if (!res.ok || body.error) throw new Error("QuickNode " + (body.error?.message || res.statusText || res.status));
+  if (!res.ok || body.error) throw new Error("Solana RPC " + (body.error?.message || res.statusText || res.status));
   return body.result;
 }
 
@@ -44,10 +41,10 @@ const asArray = x => Array.isArray(x) ? x : (x && (x.collections || x.results ||
 app.use(express.static(path.join(__dirname, "public")));
 
 app.get("/api/health", (_,res) => res.json({
-  ok:true, sources:["Magic Eden", "Solana JSON-RPC", "QuickNode DAS"],
-  quickNodeConfigured:!!process.env.QUICKNODE_RPC_URL,
-  dasConfigured:!!process.env.QUICKNODE_RPC_URL,
-  mode:"Magic Eden sales + QuickNode chain verification and DAS asset metadata"
+  ok:true, sources:["Magic Eden", "Public Solana JSON-RPC"],
+  rpcEndpoint:process.env.SOLANA_RPC_URL ? "custom" : "Solana public mainnet",
+  dasConfigured:false,
+  mode:"Magic Eden sales + public Solana chain transaction lookup; DAS disabled until a DAS provider is available"
 }));
 
 app.get("/api/collections", async (req,res) => {
@@ -70,23 +67,20 @@ app.get("/api/new-collections", async (req,res) => {
   } catch(e) { res.status(502).json({error:e.message}); }
 });
 
-// QuickNode DAS supplies normalized NFT metadata, ownership and compression data.
-app.get("/api/asset/:mint", async (req,res) => {
-  try {
-    const asset = await quicknode("getAsset", { id: req.params.mint, displayOptions: { showFungible: false } });
-    res.json({ asset, source:"QuickNode DAS" });
-  } catch(e) { res.status(502).json({error:e.message}); }
+// DAS is deliberately disabled: standard public Solana RPC does not implement DAS methods.
+app.get("/api/asset/:mint", async (_req,res) => {
+  res.status(501).json({error:"DAS provider unavailable. Use Magic Eden mint metadata for now."});
 });
 
 // Standard Solana RPC transaction lookup. This returns chain transaction metadata;
 // it does not invent or estimate a marketplace sale price.
 app.get("/api/chain/tx/:signature", async (req,res) => {
   try {
-    const transaction = await quicknode("getTransaction", [req.params.signature, {
+    const transaction = await solanaRpc("getTransaction", [req.params.signature, {
       encoding:"jsonParsed", commitment:"confirmed", maxSupportedTransactionVersion:0
     }]);
     if (!transaction) return res.status(404).json({error:"Transaction not found on Solana RPC"});
-    res.json({ transaction, source:"QuickNode Solana RPC" });
+    res.json({ transaction, source:process.env.SOLANA_RPC_URL ? "Configured Solana RPC" : "Solana public mainnet RPC" });
   } catch(e) { res.status(502).json({error:e.message}); }
 });
 
@@ -97,12 +91,7 @@ app.get("/api/mint/:mint", async (req,res) => {
       me("/tokens/"+mint, 20000),
       me("/tokens/"+mint+"/activities?offset=0&limit=20", 15000)
     ]);
-    let asset = null, dasError = null;
-    if (process.env.QUICKNODE_RPC_URL) {
-      try { asset = await quicknode("getAsset", { id:req.params.mint, displayOptions:{ showFungible:false } }); }
-      catch(e) { dasError = e.message; }
-    }
-    res.json({ token, activities: asArray(activities), asset, assetSource:asset?"QuickNode DAS":null, dasError });
+    res.json({ token, activities: asArray(activities), asset:null, assetSource:null, dasAvailable:false });
   } catch(e) { res.status(502).json({error:e.message}); }
 });
 
@@ -131,7 +120,7 @@ app.get("/api/sales", async (req,res) => {
     results.sort((a,b) => Number(b.blockTime||0)-Number(a.blockTime||0));
     const seen = new Set();
     const unique = results.filter(x => { const k=x.signature+":"+x.tokenMint; if(seen.has(k)) return false; seen.add(k); return true; });
-    res.json({ items: unique, scannedCollections: collections.length, offset: alignedOffset, limit, source:"Magic Eden collection activities", note:"Collection-wise scan; coverage depends on the collection page and API rate limits. QuickNode is used separately for chain transaction and DAS asset lookups." });
+    res.json({ items: unique, scannedCollections: collections.length, offset: alignedOffset, limit, source:"Magic Eden collection activities", note:"Collection-wise scan; coverage depends on the collection page and API rate limits. Public Solana RPC is used separately for chain transaction lookups; DAS is currently unavailable." });
   } catch(e) { res.status(502).json({error:e.message}); }
 });
 
