@@ -12,8 +12,14 @@ async function me(pathname, ttl = 15000) {
   const headers = { accept: "application/json" };
   if (process.env.MAGIC_EDEN_API_KEY) headers.Authorization = "Bearer " + process.env.MAGIC_EDEN_API_KEY;
   const res = await fetch(BASE + pathname, { headers, signal: AbortSignal.timeout(15000) });
-  if (!res.ok) throw new Error("Magic Eden API " + res.status + " for " + pathname);
-  const data = await res.json();
+  const raw = await res.text();
+  if (!res.ok) {
+    const detail = raw.slice(0, 1200).replace(/\\s+/g, " ").trim();
+    console.error("Magic Eden API error", res.status, pathname, detail);
+    throw new Error("Magic Eden API " + res.status + " for " + pathname + (detail ? " — " + detail : ""));
+  }
+  let data;
+  try { data = JSON.parse(raw); } catch (_) { throw new Error("Magic Eden returned non-JSON data for " + pathname); }
   cache.set(key, { at: Date.now(), data });
   return data;
 }
