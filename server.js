@@ -12,7 +12,7 @@ async function me(pathname, ttl = 15000) {
   if (hit && Date.now() - hit.at < ttl) return hit.data;
   const headers = { accept: "application/json" };
   if (process.env.MAGIC_EDEN_API_KEY) headers.Authorization = "Bearer " + process.env.MAGIC_EDEN_API_KEY;
-  const res = await fetch(BASE + pathname, { headers, signal: AbortSignal.timeout(15000) });
+  const res = await fetch(BASE + pathname, { headers, signal: AbortSignal.timeout(12000) });
   const raw = await res.text();
   if (!res.ok) {
     const detail = raw.slice(0, 1200).replace(/\\s+/g, " ").trim();
@@ -38,6 +38,12 @@ async function solanaRpc(method, params) {
 }
 
 const asArray = x => Array.isArray(x) ? x : (x && (x.collections || x.results || x.data)) || [];
+app.use("/api", (_req, res, next) => {
+  res.set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.set("Pragma", "no-cache");
+  res.set("Expires", "0");
+  next();
+});
 app.use(express.static(path.join(__dirname, "public")));
 
 app.get("/api/health", (_,res) => res.json({
@@ -72,8 +78,7 @@ app.get("/api/asset/:mint", async (_req,res) => {
   res.status(501).json({error:"DAS provider unavailable. Use Magic Eden mint metadata for now."});
 });
 
-// Standard Solana RPC transaction lookup. This returns chain transaction metadata;
-// it does not invent or estimate a marketplace sale price.
+// Standard Solana RPC transaction lookup. It does not invent or estimate sale prices.
 app.get("/api/chain/tx/:signature", async (req,res) => {
   try {
     const transaction = await solanaRpc("getTransaction", [req.params.signature, {
@@ -96,6 +101,7 @@ app.get("/api/mint/:mint", async (req,res) => {
 });
 
 app.get("/api/sales", async (req,res) => {
+  const startedAt = Date.now();
   try {
     const offset = Math.max(0, Number(req.query.offset)||0);
     const requestedLimit = Math.min(500, Math.max(20, Number(req.query.limit)||20));
@@ -103,25 +109,64 @@ app.get("/api/sales", async (req,res) => {
     const alignedOffset = Math.floor(offset/limit)*limit;
     const collections = asArray(await me("/collections?offset="+alignedOffset+"&limit="+limit, 60000));
     const results = [];
-    // Magic Eden remains the authoritative source for marketplace sale type and price.
-    for (const c of collections) {
-      if (!c.symbol) continue;
-      try {
-        const acts = asArray(await me("/collections/"+encodeURIComponent(c.symbol)+"/activities?offset=0&limit=20", 12000));
-        for (const a of acts) {
-          const type = String(a.type || "").toLowerCase();
-          const price = Number(a.price);
-          if (!/buy|sale|acceptbid/.test(type) || !Number.isFinite(price) || price <= 0 || !a.signature) continue;
-          results.push({ ...a, collectionSymbol:c.symbol, collectionName:c.name || a.collection || c.symbol, collectionImage:c.image || null });
+    const failures = [];
+    let nextIndex = 0;
+    let succeeded = 0;
+    // Small bounded pool avoids the old 20-request serial scan while limiting API pressure.
+    async function worker() {
+      while (true) {
+        const index = nextIndex++;
+        if (index >= collections.length) return;
+        const c = collections[index];
+        if (!c || !c.symbol) {
+          failures.push({ collection: c?.name || "Unknown collection", error: "Missing collection symbol" });
+          continue;
         }
-      } catch (_) {}
-      await sleep(550);
+        try {
+          const acts = asArray(await me("/collections/"+encodeURIComponent(c.symbol)+"/activities?offset=0&limit=20", 12000));
+          succeeded++;
+          for (const a of acts) {
+            const type = String(a.type || "").toLowerCase();
+            const price = Number(a.price);
+            if (!/buy|sale|acceptbid/.test(type) || !Number.isFinite(price) || price <= 0 || !a.signature) continue;
+            results.push({ ...a, collectionSymbol:c.symbol, collectionName:c.name || a.collection || c.symbol, collectionImage:c.image || null });
+          }
+        } catch (e) {
+          failures.push({ collection: c.name || c.symbol, error: e.message });
+          console.error("Collection activity scan failed", c.symbol, e.message);
+        }
+        await sleep(180);
+      }
     }
+    await Promise.all(Array.from({length: Math.min(3, collections.length)}, () => worker()));
     results.sort((a,b) => Number(b.blockTime||0)-Number(a.blockTime||0));
     const seen = new Set();
-    const unique = results.filter(x => { const k=x.signature+":"+x.tokenMint; if(seen.has(k)) return false; seen.add(k); return true; });
-    res.json({ items: unique, scannedCollections: collections.length, offset: alignedOffset, limit, source:"Magic Eden collection activities", note:"Collection-wise scan; coverage depends on the collection page and API rate limits. Public Solana RPC is used separately for chain transaction lookups; DAS is currently unavailable." });
-  } catch(e) { res.status(502).json({error:e.message}); }
+    const unique = results.filter(x => {
+      const k=x.signature+":"+x.tokenMint;
+      if(seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    const checkedCollections = succeeded + failures.length;
+    const scanStatus = failures.length === 0 ? "complete" : (succeeded > 0 ? "partial" : "failed");
+    res.json({
+      items: unique,
+      scannedCollections: succeeded,
+      checkedCollections,
+      totalCollections: collections.length,
+      failedCollections: failures.length,
+      failureSamples: failures.slice(0,5),
+      scanStatus,
+      scanDurationMs: Date.now()-startedAt,
+      offset: alignedOffset,
+      limit,
+      source:"Magic Eden collection activities",
+      note:"This scan checks only the requested collection page. Failed collection requests are reported; no prices are estimated. Public Solana RPC is separate and DAS is unavailable."
+    });
+  } catch(e) {
+    console.error("Sales scan failed", e.message);
+    res.status(502).json({error:e.message, scanDurationMs:Date.now()-startedAt});
+  }
 });
 
 app.listen(PORT, () => console.log("SOL SCANNER V2 listening on "+PORT));
