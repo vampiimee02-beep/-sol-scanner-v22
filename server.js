@@ -1,0 +1,75 @@
+const express = require("express");
+const path = require("path");
+const app = express();
+const PORT = process.env.PORT || 3000;
+const BASE = "https://api-mainnet.magiceden.dev/v2";
+const cache = new Map();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function me(pathname, ttl = 15000) {
+  const key = pathname;
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < ttl) return hit.data;
+  const headers = { accept: "application/json" };
+  if (process.env.MAGIC_EDEN_API_KEY) headers.Authorization = "Bearer " + process.env.MAGIC_EDEN_API_KEY;
+  const res = await fetch(BASE + pathname, { headers, signal: AbortSignal.timeout(15000) });
+  if (!res.ok) throw new Error("Magic Eden API " + res.status + " for " + pathname);
+  const data = await res.json();
+  cache.set(key, { at: Date.now(), data });
+  return data;
+}
+const asArray = x => Array.isArray(x) ? x : (x && (x.collections || x.results || x.data)) || [];
+app.use(express.static(path.join(__dirname, "public")));
+app.get("/api/health", (_,res) => res.json({ ok:true, source:"Magic Eden Solana API", mode:"collection-wise sales aggregation" }));
+app.get("/api/collections", async (req,res) => {
+  try {
+    const offset = Math.max(0, Number(req.query.offset)||0);
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit)||100));
+    const data = await me("/collections?offset="+offset+"&limit="+limit, 60000);
+    res.json({ items: asArray(data), offset, limit });
+  } catch(e) { res.status(502).json({error:e.message}); }
+});
+app.get("/api/new-collections", async (req,res) => {
+  try {
+    const offset = Math.max(0, Number(req.query.offset)||0);
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit)||100));
+    const data = await me("/launchpad/collections?offset="+offset+"&limit="+limit, 30000);
+    res.json({ items: asArray(data).filter(x => !x.chainId || x.chainId === "solana") });
+  } catch(e) { res.status(502).json({error:e.message}); }
+});
+app.get("/api/mint/:mint", async (req,res) => {
+  try {
+    const mint = encodeURIComponent(req.params.mint);
+    const [token, activities] = await Promise.all([
+      me("/tokens/"+mint, 20000),
+      me("/tokens/"+mint+"/activities?offset=0&limit=30", 15000)
+    ]);
+    res.json({ token, activities: asArray(activities) });
+  } catch(e) { res.status(502).json({error:e.message}); }
+});
+app.get("/api/sales", async (req,res) => {
+  try {
+    const offset = Math.max(0, Number(req.query.offset)||0);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit)||30));
+    const collections = asArray(await me("/collections?offset="+offset+"&limit="+limit, 60000));
+    const results = [];
+    // Deliberately paced below the public 120 requests/minute limit.
+    for (const c of collections) {
+      if (!c.symbol) continue;
+      try {
+        const acts = asArray(await me("/collections/"+encodeURIComponent(c.symbol)+"/activities?offset=0&limit=20", 12000));
+        for (const a of acts) {
+          const type = String(a.type || "").toLowerCase();
+          const price = Number(a.price);
+          if (!/buy|sale|acceptbid/.test(type) || !Number.isFinite(price) || price <= 0 || !a.signature) continue;
+          results.push({ ...a, collectionSymbol:c.symbol, collectionName:c.name || a.collection || c.symbol, collectionImage:c.image || null });
+        }
+      } catch (_) {}
+      await sleep(550);
+    }
+    results.sort((a,b) => Number(b.blockTime||0)-Number(a.blockTime||0));
+    const seen = new Set();
+    const unique = results.filter(x => { const k=x.signature+":"+x.tokenMint; if(seen.has(k)) return false; seen.add(k); return true; });
+    res.json({ items: unique, scannedCollections: collections.length, offset, limit, source:"Magic Eden collection activities", note:"Collection-wise scan; coverage depends on the collection page and API rate limits." });
+  } catch(e) { res.status(502).json({error:e.message}); }
+});
+app.listen(PORT, () => console.log("SOL SCANNER V2 listening on "+PORT));
