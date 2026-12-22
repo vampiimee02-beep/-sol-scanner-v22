@@ -100,73 +100,45 @@ app.get("/api/mint/:mint", async (req,res) => {
   } catch(e) { res.status(502).json({error:e.message}); }
 });
 
-app.get("/api/sales", async (req,res) => {
-  const startedAt = Date.now();
-  try {
-    const offset = Math.max(0, Number(req.query.offset)||0);
-    const requestedLimit = Math.min(500, Math.max(20, Number(req.query.limit)||20));
-    const limit = Math.max(20, Math.floor(requestedLimit/20)*20);
-    const alignedOffset = Math.floor(offset/limit)*limit;
-    const collections = asArray(await me("/collections?offset="+alignedOffset+"&limit="+limit, 60000));
-    const results = [];
-    const failures = [];
-    let nextIndex = 0;
-    let succeeded = 0;
-    // Small bounded pool avoids the old 20-request serial scan while limiting API pressure.
-    async function worker() {
-      while (true) {
-        const index = nextIndex++;
-        if (index >= collections.length) return;
-        const c = collections[index];
-        if (!c || !c.symbol) {
-          failures.push({ collection: c?.name || "Unknown collection", error: "Missing collection symbol" });
-          continue;
-        }
-        try {
-          const acts = asArray(await me("/collections/"+encodeURIComponent(c.symbol)+"/activities?offset=0&limit=20", 12000));
-          succeeded++;
-          for (const a of acts) {
-            const type = String(a.type || "").toLowerCase();
-            const price = Number(a.price);
-            if (!/buy|sale|acceptbid/.test(type) || !Number.isFinite(price) || price <= 0 || !a.signature) continue;
-            results.push({ ...a, collectionSymbol:c.symbol, collectionName:c.name || a.collection || c.symbol, collectionImage:c.image || null });
-          }
-        } catch (e) {
-          failures.push({ collection: c.name || c.symbol, error: e.message });
-          console.error("Collection activity scan failed", c.symbol, e.message);
-        }
-        await sleep(180);
-      }
+const globalSales = new Map();
+const globalScan = {running:false,offset:0,pageSize:100,checked:0,succeeded:0,failed:0,batches:0,page:0,lastBatchAt:null,lastError:null,reachedEnd:false};
+async function scanGlobalBatch() {
+ if (globalScan.running) return;
+ globalScan.running=true;
+ try {
+  const collections=asArray(await me("/collections?offset="+globalScan.offset+"&limit="+globalScan.pageSize,0));
+  if (!collections.length && globalScan.offset>0) {globalScan.offset=0;globalScan.page=0;globalScan.reachedEnd=true;return;}
+  globalScan.reachedEnd=collections.length<globalScan.pageSize;
+  for (const c of collections) {
+   if (!c || !c.symbol) {globalScan.failed++;globalScan.checked++;continue;}
+   try {
+    const acts=asArray(await me("/collections/"+encodeURIComponent(c.symbol)+"/activities?offset=0&limit=100",10000));
+    globalScan.succeeded++;
+    for (const a of acts) {
+     const type=String(a.type||"").toLowerCase(), price=Number(a.price);
+     if (!/buy|sale|acceptbid/.test(type)||!Number.isFinite(price)||price<=0||!a.signature) continue;
+     globalSales.set(a.signature+":"+(a.tokenMint||""),{...a,collectionSymbol:c.symbol,collectionName:c.name||a.collection||c.symbol,collectionImage:c.image||null});
     }
-    await Promise.all(Array.from({length: Math.min(3, collections.length)}, () => worker()));
-    results.sort((a,b) => Number(b.blockTime||0)-Number(a.blockTime||0));
-    const seen = new Set();
-    const unique = results.filter(x => {
-      const k=x.signature+":"+x.tokenMint;
-      if(seen.has(k)) return false;
-      seen.add(k);
-      return true;
-    });
-    const checkedCollections = succeeded + failures.length;
-    const scanStatus = failures.length === 0 ? "complete" : (succeeded > 0 ? "partial" : "failed");
-    res.json({
-      items: unique,
-      scannedCollections: succeeded,
-      checkedCollections,
-      totalCollections: collections.length,
-      failedCollections: failures.length,
-      failureSamples: failures.slice(0,5),
-      scanStatus,
-      scanDurationMs: Date.now()-startedAt,
-      offset: alignedOffset,
-      limit,
-      source:"Magic Eden collection activities",
-      note:"This scan checks only the requested collection page. Failed collection requests are reported; no prices are estimated. Public Solana RPC is separate and DAS is unavailable."
-    });
-  } catch(e) {
-    console.error("Sales scan failed", e.message);
-    res.status(502).json({error:e.message, scanDurationMs:Date.now()-startedAt});
+   } catch(e) {globalScan.failed++;globalScan.lastError=e.message;console.error("Collection scan failed",c.symbol,e.message);}
+   globalScan.checked++;
+   await sleep(650);
   }
+  globalScan.batches++;
+  globalScan.page=Math.floor(globalScan.offset/globalScan.pageSize)+1;
+  globalScan.offset=globalScan.reachedEnd?0:globalScan.offset+globalScan.pageSize;
+  globalScan.lastBatchAt=new Date().toISOString();
+  const cutoff=Math.floor(Date.now()/1000)-604800;
+  for (const [key,value] of globalSales) if (Number(value.blockTime||0)<cutoff) globalSales.delete(key);
+  while (globalSales.size>5000) globalSales.delete(globalSales.keys().next().value);
+  console.log("Global scan batch",globalScan.checked,globalSales.size,globalScan.offset);
+ } catch(e) {globalScan.lastError=e.message;console.error("Global scan failed",e.message);}
+ finally {globalScan.running=false;}
+}
+app.get("/api/sales",(_req,res)=>{
+ const items=[...globalSales.values()].sort((a,b)=>Number(b.blockTime||0)-Number(a.blockTime||0));
+ res.json({items,scannedCollections:globalScan.checked,checkedCollections:globalScan.checked,totalCollections:null,successfulCollections:globalScan.succeeded,failedCollections:globalScan.failed,scanStatus:globalScan.lastError?"partial":(globalScan.running?"running":"complete"),scanRunning:globalScan.running,batchesCompleted:globalScan.batches,currentPage:globalScan.page,nextOffset:globalScan.offset,lastBatchAt:globalScan.lastBatchAt,source:"Magic Eden rotating collection activities",note:"Continuous paginated scan; coverage grows batch by batch, not an instant marketplace-wide feed. In-memory results reset when service restarts."});
 });
+scanGlobalBatch();
+setInterval(scanGlobalBatch,70000);
 
 app.listen(PORT, () => console.log("SOL SCANNER V2 listening on "+PORT));
