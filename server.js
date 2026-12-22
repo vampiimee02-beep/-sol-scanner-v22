@@ -29,9 +29,11 @@ app.get("/api/health", (_,res) => res.json({ ok:true, source:"Magic Eden Solana 
 app.get("/api/collections", async (req,res) => {
   try {
     const offset = Math.max(0, Number(req.query.offset)||0);
-    const limit = Math.min(500, Math.max(1, Number(req.query.limit)||100));
-    const data = await me("/collections?offset="+offset+"&limit="+limit, 60000);
-    res.json({ items: asArray(data), offset, limit });
+    const requestedLimit = Math.min(500, Math.max(20, Number(req.query.limit)||100));
+    const limit = Math.max(20, Math.floor(requestedLimit/20)*20);
+    const alignedOffset = Math.floor(offset/limit)*limit;
+    const data = await me("/collections?offset="+alignedOffset+"&limit="+limit, 60000);
+    res.json({ items: asArray(data), offset: alignedOffset, limit });
   } catch(e) { res.status(502).json({error:e.message}); }
 });
 app.get("/api/new-collections", async (req,res) => {
@@ -47,7 +49,7 @@ app.get("/api/mint/:mint", async (req,res) => {
     const mint = encodeURIComponent(req.params.mint);
     const [token, activities] = await Promise.all([
       me("/tokens/"+mint, 20000),
-      me("/tokens/"+mint+"/activities?offset=0&limit=30", 15000)
+      me("/tokens/"+mint+"/activities?offset=0&limit=20", 15000)
     ]);
     res.json({ token, activities: asArray(activities) });
   } catch(e) { res.status(502).json({error:e.message}); }
@@ -55,8 +57,10 @@ app.get("/api/mint/:mint", async (req,res) => {
 app.get("/api/sales", async (req,res) => {
   try {
     const offset = Math.max(0, Number(req.query.offset)||0);
-    const limit = Math.min(100, Math.max(1, Number(req.query.limit)||30));
-    const collections = asArray(await me("/collections?offset="+offset+"&limit="+limit, 60000));
+    const requestedLimit = Math.min(500, Math.max(20, Number(req.query.limit)||20));
+    const limit = Math.max(20, Math.floor(requestedLimit/20)*20);
+    const alignedOffset = Math.floor(offset/limit)*limit;
+    const collections = asArray(await me("/collections?offset="+alignedOffset+"&limit="+limit, 60000));
     const results = [];
     // Deliberately paced below the public 120 requests/minute limit.
     for (const c of collections) {
@@ -75,7 +79,7 @@ app.get("/api/sales", async (req,res) => {
     results.sort((a,b) => Number(b.blockTime||0)-Number(a.blockTime||0));
     const seen = new Set();
     const unique = results.filter(x => { const k=x.signature+":"+x.tokenMint; if(seen.has(k)) return false; seen.add(k); return true; });
-    res.json({ items: unique, scannedCollections: collections.length, offset, limit, source:"Magic Eden collection activities", note:"Collection-wise scan; coverage depends on the collection page and API rate limits." });
+    res.json({ items: unique, scannedCollections: collections.length, offset: alignedOffset, limit, source:"Magic Eden collection activities", note:"Collection-wise scan; coverage depends on the collection page and API rate limits." });
   } catch(e) { res.status(502).json({error:e.message}); }
 });
 app.listen(PORT, () => console.log("SOL SCANNER V2 listening on "+PORT));
