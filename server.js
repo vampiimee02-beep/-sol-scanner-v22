@@ -128,6 +128,66 @@ const LIVE_PROGRAMS = [
 ];
 const liveState = { connected:false, subscribed:0, notifications:0, transactionsChecked:0, salesFound:0, lastEventAt:null, lastError:null, reconnects:0 };
 const seenSignatures = new Set();
+let backfillRunning = false;
+let backfillLastRun = null;
+let backfillCollectionsChecked = 0;
+let backfillSalesFound = 0;
+function pakistanDayStartSeconds() {
+  const now = new Date();
+  const local = new Date(now.getTime() + 5 * 60 * 60 * 1000);
+  const midnightUtc = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()) - 5 * 60 * 60 * 1000;
+  return Math.floor(midnightUtc / 1000);
+}
+function isCompletedSaleActivity(activity) {
+  const type = String(activity?.type || activity?.txType || activity?.activityType || "").replace(/[_\\s-]/g, "").toLowerCase();
+  return ["buynow","sellnow","acceptbid","sale"].includes(type) && Number(activity?.price) > 0;
+}
+async function backfillTodaySales() {
+  if (backfillRunning) return;
+  backfillRunning = true;
+  backfillLastRun = new Date().toISOString();
+  backfillCollectionsChecked = 0;
+  backfillSalesFound = 0;
+  try {
+    const collections = [...discoveredCollections.values()];
+    const cutoff = pakistanDayStartSeconds();
+    console.log("Starting same-day Magic Eden sales backfill", { collections: collections.length, cutoff });
+    for (const collection of collections) {
+      try {
+        const activities = asArray(await me("/collections/" + encodeURIComponent(collection.symbol) + "/activities?offset=0&limit=1000", 0));
+        backfillCollectionsChecked++;
+        for (const activity of activities) {
+          if (!isCompletedSaleActivity(activity) || Number(activity.blockTime || 0) < cutoff) continue;
+          const mint = activity.tokenMint || activity.tokenAddress;
+          if (!mint || !activity.signature) continue;
+          const key = activity.signature + ":" + mint;
+          if (globalSales.has(key)) continue;
+          globalSales.set(key, {
+            ...activity,
+            tokenMint: mint,
+            collectionSymbol: activity.collectionSymbol || collection.symbol,
+            collectionName: collection.name || activity.collection || collection.symbol,
+            image: activity.image || collection.image || null,
+            source: "Magic Eden same-day collection activity"
+          });
+          backfillSalesFound++;
+        }
+      } catch (e) {
+        console.error("Historical collection backfill failed", collection.symbol, e.message);
+      }
+      await sleep(1050);
+    }
+    console.log("Same-day Magic Eden backfill complete", {
+      collectionsChecked: backfillCollectionsChecked,
+      salesAdded: backfillSalesFound
+    });
+  } catch (e) {
+    console.error("Same-day Magic Eden backfill failed", e.message);
+  } finally {
+    backfillRunning = false;
+  }
+}
+
 const wsEndpoint = process.env.SOLANA_WS_URL || "wss://api.mainnet.solana.com";
 
 async function inspectLiveSignature(signature) {
@@ -214,12 +274,14 @@ function connectLiveFeed() {
   });
 }
 connectLiveFeed();
+setTimeout(backfillTodaySales, 15000);
+setInterval(backfillTodaySales, 20 * 60 * 1000);
 
 app.get("/api/sales",(_req,res)=>{
  const items=[...globalSales.values()].sort((a,b)=>Number(b.blockTime||0)-Number(a.blockTime||0));
  res.json({items,scanStatus:liveState.connected?"live":"reconnecting",scanRunning:liveState.connected,
   source:"Magic Eden confirmed sale activities via public Solana WebSocket",
-  live:{...liveState,programs:LIVE_PROGRAMS.length},
+  live:{...liveState,programs:LIVE_PROGRAMS.length,backfillRunning,backfillLastRun,backfillCollectionsChecked,backfillSalesFound},
   note:"Near-real-time Magic Eden program event listener. Confirmed sale prices are taken from matching Magic Eden token activity records; shared public RPC may rate-limit or drop connections."});
 });
 
