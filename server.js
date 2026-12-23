@@ -64,20 +64,34 @@ app.get("/api/collections", async (req,res) => {
   } catch(e) { res.status(502).json({error:e.message}); }
 });
 
-app.get("/api/new-collections", async (_req,res) => {
+const discoveredCollections = new Map();
+let discoverySequence = 0;
+async function refreshDiscoveredCollections() {
   try {
-    // Upcoming and last-30-day Solana launches only. Directory route remains unchanged.
-    const data = await me("/launchpad/collections?offset=0&limit=500", 30000);
-    const cutoff = Date.now() - 30*24*60*60*1000;
-    const items = asArray(data)
-      .filter(x => x && x.chainId === "solana" && x.launchDatetime)
-      .map(x => ({...x, _launchTs:Date.parse(x.launchDatetime)}))
-      .filter(x => Number.isFinite(x._launchTs) && x._launchTs >= cutoff)
-      .sort((a,b) => b._launchTs - a._launchTs)
-      .map(({_launchTs,...x}) => x);
-    res.json({items, windowDays:30, count:items.length, sort:"launchDatetime_desc"});
-  } catch(e) { res.status(502).json({error:e.message}); }
+    const rows = asArray(await me("/collections?offset=0&limit=500", 0));
+    const now = new Date().toISOString();
+    for (const c of rows) {
+      if (!c || !c.symbol || c.isFlagged === true || Number(c.listedCount || 0) < 1) continue;
+      const previous = discoveredCollections.get(c.symbol);
+      discoveredCollections.set(c.symbol, {
+        ...c,
+        firstSeenAt: previous ? previous.firstSeenAt : now,
+        firstSeenOrder: previous ? previous.firstSeenOrder : ++discoverySequence
+      });
+    }
+    while (discoveredCollections.size > 2000) {
+      const oldest = [...discoveredCollections.entries()].sort((a,b)=>a[1].firstSeenOrder-b[1].firstSeenOrder)[0];
+      if (oldest) discoveredCollections.delete(oldest[0]); else break;
+    }
+    console.log("Magic Eden directory discovery refreshed", {directoryRows:rows.length, tradeableTracked:discoveredCollections.size});
+  } catch(e) { console.error("Directory discovery refresh failed", e.message); }
+}
+app.get("/api/new-collections", (_req,res) => {
+  const items = [...discoveredCollections.values()].sort((a,b)=>b.firstSeenOrder-a.firstSeenOrder);
+  res.json({items, count:items.length, source:"Magic Eden collection directory", filter:"not flagged; at least one active listing", sort:"first detected newest first"});
 });
+refreshDiscoveredCollections();
+setInterval(refreshDiscoveredCollections, 60000);
 
 // DAS is deliberately disabled: standard public Solana RPC does not implement DAS methods.
 app.get("/api/asset/:mint", async (_req,res) => {
@@ -107,42 +121,76 @@ app.get("/api/mint/:mint", async (req,res) => {
 });
 
 const globalSales = new Map();
-const globalScan = {running:false,offset:0,pageSize:100,checked:0,succeeded:0,failed:0,batches:0,page:0,lastBatchAt:null,lastError:null,reachedEnd:false};
-async function scanGlobalBatch() {
- if (globalScan.running) return;
- globalScan.running=true;
- try {
-  const collections=asArray(await me("/collections?offset="+globalScan.offset+"&limit="+globalScan.pageSize,0));
-  if (!collections.length && globalScan.offset>0) {globalScan.offset=0;globalScan.page=0;globalScan.reachedEnd=true;return;}
-  globalScan.reachedEnd=collections.length<globalScan.pageSize;
-  for (const c of collections) {
-   if (!c || !c.symbol) {globalScan.failed++;globalScan.checked++;continue;}
-   try {
-    const acts=asArray(await me("/collections/"+encodeURIComponent(c.symbol)+"/activities?offset=0&limit=100",10000));
-    globalScan.succeeded++;
-    for (const a of acts) {
-     const type=String(a.type||"").toLowerCase(), price=Number(a.price);
-     if (!/buy|sale|acceptbid/.test(type)||!Number.isFinite(price)||price<=0||!a.signature) continue;
-     globalSales.set(a.signature+":"+(a.tokenMint||""),{...a,collectionSymbol:c.symbol,collectionName:c.name||a.collection||c.symbol,collectionImage:c.image||null});
+const globalScan = {
+  checked:0, succeeded:0, failed:0, batches:0,
+  hotOffset:0, backgroundOffset:500, hotChecked:0, backgroundChecked:0,
+  lastBatchAt:null, lastError:null
+};
+async function scanSalesLane(lane) {
+  if (globalScan[lane+"Running"]) return;
+  globalScan[lane+"Running"] = true;
+  try {
+    const offset = lane === "hot" ? globalScan.hotOffset : globalScan.backgroundOffset;
+    const collections = asArray(await me("/collections?offset="+offset+"&limit=100",0));
+    if (!collections.length) {
+      if (lane === "hot") globalScan.hotOffset = 0;
+      else globalScan.backgroundOffset = 500;
+      return;
     }
-   } catch(e) {globalScan.failed++;globalScan.lastError=e.message;console.error("Collection scan failed",c.symbol,e.message);}
-   globalScan.checked++;
-   await sleep(650);
+    for (const c of collections) {
+      if (!c || !c.symbol) { globalScan.failed++; globalScan.checked++; continue; }
+      try {
+        const acts = asArray(await me("/collections/"+encodeURIComponent(c.symbol)+"/activities?offset=0&limit=30",0));
+        globalScan.succeeded++;
+        for (const a of acts) {
+          const type = String(a.type || "").toLowerCase();
+          const price = Number(a.price);
+          if (!/buy|sale|acceptbid/.test(type) || !Number.isFinite(price) || price <= 0 || !a.signature) continue;
+          globalSales.set(a.signature+":"+(a.tokenMint||""), {
+            ...a, collectionSymbol:c.symbol,
+            collectionName:c.name || a.collection || c.symbol,
+            collectionImage:c.image || null
+          });
+        }
+      } catch(e) {
+        globalScan.failed++; globalScan.lastError = e.message;
+        console.error("Magic Eden sales scan failed",c.symbol,e.message);
+      }
+      globalScan.checked++;
+      if (lane === "hot") globalScan.hotChecked++; else globalScan.backgroundChecked++;
+      await sleep(1000);
+    }
+    if (lane === "hot") globalScan.hotOffset = offset + collections.length >= 500 ? 0 : offset + collections.length;
+    else globalScan.backgroundOffset = offset + collections.length >= 500000 ? 500 : offset + collections.length;
+    globalScan.batches++;
+    globalScan.lastBatchAt = new Date().toISOString();
+    const cutoff = Math.floor(Date.now()/1000)-604800;
+    for (const [key,value] of globalSales) if (Number(value.blockTime||0) < cutoff) globalSales.delete(key);
+    while (globalSales.size > 5000) globalSales.delete(globalSales.keys().next().value);
+    console.log("Magic Eden sales lane batch",lane,{checked:globalScan.checked,sales:globalSales.size,hotOffset:globalScan.hotOffset,backgroundOffset:globalScan.backgroundOffset});
+  } catch(e) {
+    globalScan.lastError = e.message;
+    console.error("Magic Eden "+lane+" scan lane failed",e.message);
+  } finally {
+    globalScan[lane+"Running"] = false;
+    setTimeout(()=>scanSalesLane(lane),100);
   }
-  globalScan.batches++;
-  globalScan.page=Math.floor(globalScan.offset/globalScan.pageSize)+1;
-  globalScan.offset=globalScan.reachedEnd?0:globalScan.offset+globalScan.pageSize;
-  globalScan.lastBatchAt=new Date().toISOString();
-  const cutoff=Math.floor(Date.now()/1000)-604800;
-  for (const [key,value] of globalSales) if (Number(value.blockTime||0)<cutoff) globalSales.delete(key);
-  while (globalSales.size>5000) globalSales.delete(globalSales.keys().next().value);
-  console.log("Global scan batch",globalScan.checked,globalSales.size,globalScan.offset);
- } catch(e) {globalScan.lastError=e.message;console.error("Global scan failed",e.message);}
- finally {globalScan.running=false;}
 }
+scanSalesLane("hot");
+setTimeout(()=>scanSalesLane("background"),500);
 app.get("/api/sales",(_req,res)=>{
  const items=[...globalSales.values()].sort((a,b)=>Number(b.blockTime||0)-Number(a.blockTime||0));
- res.json({items,scannedCollections:globalScan.checked,checkedCollections:globalScan.checked,totalCollections:null,successfulCollections:globalScan.succeeded,failedCollections:globalScan.failed,scanStatus:globalScan.lastError?"partial":(globalScan.running?"running":"complete"),scanRunning:globalScan.running,batchesCompleted:globalScan.batches,currentPage:globalScan.page,nextOffset:globalScan.offset,lastBatchAt:globalScan.lastBatchAt,source:"Magic Eden rotating collection activities",note:"Continuous paginated scan; coverage grows batch by batch, not an instant marketplace-wide feed. In-memory results reset when service restarts."});
+ res.json({
+  items, scannedCollections:globalScan.checked, checkedCollections:globalScan.checked,
+  totalCollections:null, successfulCollections:globalScan.succeeded, failedCollections:globalScan.failed,
+  scanStatus:globalScan.lastError?"partial":((globalScan.hotRunning||globalScan.backgroundRunning)?"running":"active"),
+  scanRunning:!!(globalScan.hotRunning||globalScan.backgroundRunning),
+  batchesCompleted:globalScan.batches, hotCollectionsChecked:globalScan.hotChecked,
+  backgroundCollectionsChecked:globalScan.backgroundChecked,
+  nextOffset:globalScan.backgroundOffset, priorityOffset:globalScan.hotOffset,
+  lastBatchAt:globalScan.lastBatchAt, source:"Magic Eden collection activities",
+  note:"Priority lane continuously refreshes the first 500 directory collections; background lane rotates through the wider directory. This is not a real-time global marketplace event stream."
+ });
 });
 scanGlobalBatch();
 setInterval(scanGlobalBatch,70000);
