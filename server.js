@@ -163,7 +163,7 @@ async function backfillTodaySales() {
     console.log("Starting same-day Magic Eden sales backfill", { collections: collections.length, cutoff });
     for (const collection of collections) {
       try {
-        const activities = asArray(await me("/collections/" + encodeURIComponent(collection.symbol) + "/activities?offset=0&limit=1000", 0));
+        const activities = asArray(await me("/collections/" + encodeURIComponent(collection.symbol) + "/activities?offset=0&limit=500", 0));
         backfillCollectionsChecked++;
         for (const activity of activities) {
           if (!isCompletedSaleActivity(activity) || Number(activity.blockTime || 0) < cutoff) continue;
