@@ -157,7 +157,10 @@ async function inspectLiveSignature(signature) {
           me("/tokens/"+encodeURIComponent(mint),20000),
           me("/tokens/"+encodeURIComponent(mint)+"/activities?offset=0&limit=20",5000)
         ]);
-        const match=asArray(activities).find(a=>a.signature===signature);
+        const match=asArray(activities).find(a=>{
+          const type=String(a.type||a.txType||a.activityType||"").toLowerCase();
+          return a.signature===signature && (type==="buynow" || type==="acceptbid");
+        });
         if (!match) continue;
         const price=Number(match.price);
         if (!Number.isFinite(price)||price<=0) continue;
