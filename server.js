@@ -67,12 +67,16 @@ app.get("/api/collections", async (req,res) => {
 
 const discoveredCollections = new Map();
 let discoverySequence = 0;
+let discoveryOffset = 0;
 async function refreshDiscoveredCollections() {
   try {
-    const rows = asArray(await me("/collections?offset=0&limit=500", 0));
+    // Walk the complete Magic Eden directory 500 rows at a time instead of
+    // repeatedly reading only its first page. Do not rely on listedCount:
+    // many valid collection rows omit that field.
+    const rows = asArray(await me("/collections?offset=" + discoveryOffset + "&limit=500", 0));
     const now = new Date().toISOString();
     for (const c of rows) {
-      if (!c || !c.symbol || c.isFlagged === true || Number(c.listedCount || 0) < 1) continue;
+      if (!c || !c.symbol || c.isFlagged === true) continue;
       const previous = discoveredCollections.get(c.symbol);
       discoveredCollections.set(c.symbol, {
         ...c,
@@ -80,16 +84,21 @@ async function refreshDiscoveredCollections() {
         firstSeenOrder: previous ? previous.firstSeenOrder : ++discoverySequence
       });
     }
+    if (rows.length < 500) discoveryOffset = 0;
+    else discoveryOffset += 500;
     while (discoveredCollections.size > 2000) {
       const oldest = [...discoveredCollections.entries()].sort((a,b)=>a[1].firstSeenOrder-b[1].firstSeenOrder)[0];
       if (oldest) discoveredCollections.delete(oldest[0]); else break;
     }
-    console.log("Magic Eden directory discovery refreshed", {directoryRows:rows.length, tradeableTracked:discoveredCollections.size});
+    console.log("Magic Eden directory discovery refreshed", {
+      directoryRows: rows.length, nextOffset: discoveryOffset,
+      tradeableTracked: discoveredCollections.size
+    });
   } catch(e) { console.error("Directory discovery refresh failed", e.message); }
 }
 app.get("/api/new-collections", (_req,res) => {
   const items = [...discoveredCollections.values()].sort((a,b)=>b.firstSeenOrder-a.firstSeenOrder);
-  res.json({items, count:items.length, source:"Magic Eden collection directory", filter:"not flagged; at least one active listing", sort:"first detected newest first"});
+  res.json({items, count:items.length, source:"Magic Eden collection directory", filter:"not flagged; directory discovery", sort:"first detected newest first"});
 });
 refreshDiscoveredCollections();
 setInterval(refreshDiscoveredCollections, 60000);
