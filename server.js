@@ -158,7 +158,7 @@ async function scanSalesLane(lane) {
       }
       globalScan.checked++;
       if (lane === "hot") globalScan.hotChecked++; else globalScan.backgroundChecked++;
-      await sleep(1000);
+      await sleep(1050);
     }
     if (lane === "hot") globalScan.hotOffset = offset + collections.length >= 500 ? 0 : offset + collections.length;
     else globalScan.backgroundOffset = offset + collections.length >= 500000 ? 500 : offset + collections.length;
