@@ -1,5 +1,6 @@
 const express = require("express");
 const path = require("path");
+const WebSocket = require("ws");
 const app = express();
 const PORT = process.env.PORT || 3000;
 const BASE = "https://api-mainnet.magiceden.dev/v2";
@@ -121,78 +122,102 @@ app.get("/api/mint/:mint", async (req,res) => {
 });
 
 const globalSales = new Map();
-const globalScan = {
-  checked:0, succeeded:0, failed:0, batches:0,
-  hotOffset:0, backgroundOffset:500, hotChecked:0, backgroundChecked:0,
-  lastBatchAt:null, lastError:null
-};
-async function scanSalesLane(lane) {
-  if (globalScan[lane+"Running"]) return;
-  globalScan[lane+"Running"] = true;
+const LIVE_PROGRAMS = [
+  "M2mx93ekt1fmXSVkTrUL9xVFHkmME8HTUi5Cyc5aF7K",
+  "mmm3XBJg5gk8XJxEKBvdgptZz6SgK4tXvn36sodowMc"
+];
+const liveState = { connected:false, subscribed:0, notifications:0, transactionsChecked:0, salesFound:0, lastEventAt:null, lastError:null, reconnects:0 };
+const seenSignatures = new Set();
+const wsEndpoint = process.env.SOLANA_WS_URL || "wss://api.mainnet.solana.com";
+
+async function inspectLiveSignature(signature) {
+  if (!signature || seenSignatures.has(signature)) return;
+  seenSignatures.add(signature);
+  if (seenSignatures.size > 20000) seenSignatures.delete(seenSignatures.values().next().value);
   try {
-    const offset = lane === "hot" ? globalScan.hotOffset : globalScan.backgroundOffset;
-    const collections = asArray(await me("/collections?offset="+offset+"&limit=100",0));
-    if (!collections.length) {
-      if (lane === "hot") globalScan.hotOffset = 0;
-      else globalScan.backgroundOffset = 500;
+    const tx = await solanaRpc("getTransaction", [signature, {
+      encoding:"jsonParsed", commitment:"confirmed", maxSupportedTransactionVersion:0
+    }]);
+    liveState.transactionsChecked++;
+    if (!tx) return;
+    const pre = tx.meta?.preTokenBalances || [];
+    const post = tx.meta?.postTokenBalances || [];
+    const before = new Map(pre.filter(x=>Number(x.uiTokenAmount?.decimals)===0).map(x=>[x.mint,x]));
+    const after = new Map(post.filter(x=>Number(x.uiTokenAmount?.decimals)===0).map(x=>[x.mint,x]));
+    const candidates = new Set();
+    for (const mint of new Set([...before.keys(),...after.keys()])) {
+      const a=before.get(mint), b=after.get(mint);
+      const ao=a?.owner||"", bo=b?.owner||"";
+      const aa=Number(a?.uiTokenAmount?.uiAmount||0), ba=Number(b?.uiTokenAmount?.uiAmount||0);
+      if ((aa>0 && ba>0 && ao!==bo) || (aa>0 && ba===0) || (aa===0 && ba>0)) candidates.add(mint);
+    }
+    for (const mint of candidates) {
+      try {
+        const [token, activities] = await Promise.all([
+          me("/tokens/"+encodeURIComponent(mint),20000),
+          me("/tokens/"+encodeURIComponent(mint)+"/activities?offset=0&limit=20",5000)
+        ]);
+        const match=asArray(activities).find(a=>a.signature===signature);
+        if (!match) continue;
+        const price=Number(match.price);
+        if (!Number.isFinite(price)||price<=0) continue;
+        const collection=token.collection||{};
+        globalSales.set(signature+":"+mint,{
+          ...match, tokenMint:mint, collectionSymbol:collection.symbol||token.collectionSymbol||null,
+          collectionName:collection.name||token.collectionName||token.name||"Magic Eden sale",
+          image:token.image||token.img||null, collectionImage:collection.image||null,
+          source:"Magic Eden confirmed activity"
+        });
+        liveState.salesFound++;
+        console.log("Live Magic Eden sale confirmed",{signature,mint,price});
+      } catch(e) { liveState.lastError=e.message; }
+    }
+    const cutoff=Math.floor(Date.now()/1000)-604800;
+    for(const [key,value] of globalSales) if(Number(value.blockTime||0)<cutoff) globalSales.delete(key);
+    while(globalSales.size>5000) globalSales.delete(globalSales.keys().next().value);
+  } catch(e) { liveState.lastError=e.message; console.error("Live transaction lookup failed",e.message); }
+}
+
+function connectLiveFeed() {
+  const ws=new WebSocket(wsEndpoint);
+  let nextId=1;
+  const requestMap=new Map();
+  ws.on("open",()=>{
+    liveState.connected=true; liveState.lastError=null;
+    LIVE_PROGRAMS.forEach(program=>{
+      const id=nextId++;
+      requestMap.set(id,program);
+      ws.send(JSON.stringify({jsonrpc:"2.0",id,method:"logsSubscribe",params:[{mentions:[program]},{commitment:"confirmed"}]}));
+    });
+    console.log("Public Solana live WebSocket connected");
+  });
+  ws.on("message",raw=>{
+    let msg; try{msg=JSON.parse(raw.toString())}catch(_){return}
+    if(msg.id && requestMap.has(msg.id)){
+      if(msg.error) liveState.lastError=msg.error.message||"WebSocket subscription rejected";
+      else liveState.subscribed++;
       return;
     }
-    for (const c of collections) {
-      if (!c || !c.symbol) { globalScan.failed++; globalScan.checked++; continue; }
-      try {
-        const acts = asArray(await me("/collections/"+encodeURIComponent(c.symbol)+"/activities?offset=0&limit=30",0));
-        globalScan.succeeded++;
-        for (const a of acts) {
-          const type = String(a.type || "").toLowerCase();
-          const price = Number(a.price);
-          if (!/buy|sale|acceptbid/.test(type) || !Number.isFinite(price) || price <= 0 || !a.signature) continue;
-          globalSales.set(a.signature+":"+(a.tokenMint||""), {
-            ...a, collectionSymbol:c.symbol,
-            collectionName:c.name || a.collection || c.symbol,
-            collectionImage:c.image || null
-          });
-        }
-      } catch(e) {
-        globalScan.failed++; globalScan.lastError = e.message;
-        console.error("Magic Eden sales scan failed",c.symbol,e.message);
-      }
-      globalScan.checked++;
-      if (lane === "hot") globalScan.hotChecked++; else globalScan.backgroundChecked++;
-      await sleep(1050);
-    }
-    if (lane === "hot") globalScan.hotOffset = offset + collections.length >= 500 ? 0 : offset + collections.length;
-    else globalScan.backgroundOffset = offset + collections.length >= 500000 ? 500 : offset + collections.length;
-    globalScan.batches++;
-    globalScan.lastBatchAt = new Date().toISOString();
-    const cutoff = Math.floor(Date.now()/1000)-604800;
-    for (const [key,value] of globalSales) if (Number(value.blockTime||0) < cutoff) globalSales.delete(key);
-    while (globalSales.size > 5000) globalSales.delete(globalSales.keys().next().value);
-    console.log("Magic Eden sales lane batch",lane,{checked:globalScan.checked,sales:globalSales.size,hotOffset:globalScan.hotOffset,backgroundOffset:globalScan.backgroundOffset});
-  } catch(e) {
-    globalScan.lastError = e.message;
-    console.error("Magic Eden "+lane+" scan lane failed",e.message);
-  } finally {
-    globalScan[lane+"Running"] = false;
-    setTimeout(()=>scanSalesLane(lane),100);
-  }
+    if(msg.method!=="logsNotification") return;
+    const value=msg.params?.result?.value;
+    if(!value || value.err) return;
+    liveState.notifications++; liveState.lastEventAt=new Date().toISOString();
+    inspectLiveSignature(value.signature);
+  });
+  ws.on("error",e=>{liveState.lastError=e.message;});
+  ws.on("close",()=>{
+    liveState.connected=false; liveState.subscribed=0; liveState.reconnects++;
+    setTimeout(connectLiveFeed,5000);
+  });
 }
-scanSalesLane("hot");
-setTimeout(()=>scanSalesLane("background"),500);
+connectLiveFeed();
+
 app.get("/api/sales",(_req,res)=>{
  const items=[...globalSales.values()].sort((a,b)=>Number(b.blockTime||0)-Number(a.blockTime||0));
- res.json({
-  items, scannedCollections:globalScan.checked, checkedCollections:globalScan.checked,
-  totalCollections:null, successfulCollections:globalScan.succeeded, failedCollections:globalScan.failed,
-  scanStatus:globalScan.lastError?"partial":((globalScan.hotRunning||globalScan.backgroundRunning)?"running":"active"),
-  scanRunning:!!(globalScan.hotRunning||globalScan.backgroundRunning),
-  batchesCompleted:globalScan.batches, hotCollectionsChecked:globalScan.hotChecked,
-  backgroundCollectionsChecked:globalScan.backgroundChecked,
-  nextOffset:globalScan.backgroundOffset, priorityOffset:globalScan.hotOffset,
-  lastBatchAt:globalScan.lastBatchAt, source:"Magic Eden collection activities",
-  note:"Priority lane continuously refreshes the first 500 directory collections; background lane rotates through the wider directory. This is not a real-time global marketplace event stream."
- });
+ res.json({items,scanStatus:liveState.connected?"live":"reconnecting",scanRunning:liveState.connected,
+  source:"Magic Eden confirmed sale activities via public Solana WebSocket",
+  live:{...liveState,programs:LIVE_PROGRAMS.length},
+  note:"Near-real-time Magic Eden program event listener. Confirmed sale prices are taken from matching Magic Eden token activity records; shared public RPC may rate-limit or drop connections."});
 });
-scanGlobalBatch();
-setInterval(scanGlobalBatch,70000);
 
 app.listen(PORT, () => console.log("SOL SCANNER V2 listening on "+PORT));
