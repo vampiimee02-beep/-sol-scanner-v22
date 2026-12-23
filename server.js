@@ -190,6 +190,41 @@ async function backfillTodaySales() {
 
 const wsEndpoint = process.env.SOLANA_WS_URL || "wss://api.mainnet.solana.com";
 
+const signatureQueue = [];
+const queuedSignatures = new Set();
+let signatureWorkerRunning = false;
+let rpcCooldownUntil = 0;
+let rpcBackoffMs = 5000;
+let droppedQueuedSignatures = 0;
+
+function enqueueLiveSignature(signature) {
+  if (!signature || seenSignatures.has(signature) || queuedSignatures.has(signature)) return;
+  if (signatureQueue.length >= 3000) {
+    const dropped = signatureQueue.shift();
+    if (dropped) queuedSignatures.delete(dropped);
+    droppedQueuedSignatures++;
+  }
+  signatureQueue.push(signature);
+  queuedSignatures.add(signature);
+  drainSignatureQueue();
+}
+
+async function drainSignatureQueue() {
+  if (signatureWorkerRunning) return;
+  signatureWorkerRunning = true;
+  try {
+    while (signatureQueue.length) {
+      if (Date.now() < rpcCooldownUntil) await sleep(rpcCooldownUntil - Date.now());
+      const signature = signatureQueue.shift();
+      queuedSignatures.delete(signature);
+      await inspectLiveSignature(signature);
+      await sleep(1200);
+    }
+  } finally {
+    signatureWorkerRunning = false;
+    if (signatureQueue.length) drainSignatureQueue();
+  }
+}
 async function inspectLiveSignature(signature) {
   if (!signature || seenSignatures.has(signature)) return;
   seenSignatures.add(signature);
@@ -199,6 +234,7 @@ async function inspectLiveSignature(signature) {
       encoding:"jsonParsed", commitment:"confirmed", maxSupportedTransactionVersion:0
     }]);
     liveState.transactionsChecked++;
+    rpcBackoffMs = 5000;
     if (!tx) return;
     const pre = tx.meta?.preTokenBalances || [];
     const post = tx.meta?.postTokenBalances || [];
@@ -238,7 +274,19 @@ async function inspectLiveSignature(signature) {
     const cutoff=Math.floor(Date.now()/1000)-604800;
     for(const [key,value] of globalSales) if(Number(value.blockTime||0)<cutoff) globalSales.delete(key);
     while(globalSales.size>5000) globalSales.delete(globalSales.keys().next().value);
-  } catch(e) { liveState.lastError=e.message; console.error("Live transaction lookup failed",e.message); }
+  } catch(e) {
+    liveState.lastError=e.message;
+    console.error("Live transaction lookup failed",e.message);
+    if (/too many requests|429/i.test(e.message)) {
+      seenSignatures.delete(signature);
+      if (!queuedSignatures.has(signature)) {
+        signatureQueue.push(signature);
+        queuedSignatures.add(signature);
+      }
+      rpcCooldownUntil = Date.now() + rpcBackoffMs;
+      rpcBackoffMs = Math.min(60000, rpcBackoffMs * 2);
+    }
+  }
 }
 
 function connectLiveFeed() {
@@ -265,7 +313,7 @@ function connectLiveFeed() {
     const value=msg.params?.result?.value;
     if(!value || value.err) return;
     liveState.notifications++; liveState.lastEventAt=new Date().toISOString();
-    inspectLiveSignature(value.signature);
+    enqueueLiveSignature(value.signature);
   });
   ws.on("error",e=>{liveState.lastError=e.message;});
   ws.on("close",()=>{
