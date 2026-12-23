@@ -281,23 +281,23 @@ app.get("/api/legacy-probe", async (req,res) => {
   const symbol = String(req.query.symbol || "space_runners").replace(/[^a-zA-Z0-9_-]/g, "").slice(0,80);
   if (!symbol) return res.status(400).json({error:"A collection symbol is required"});
   try {
-    const q = { "$match": { "collection_symbol": symbol }, "$sort": { "blockTime": -1, "createdAt": -1 }, "$skip": 0, "$limit": 10 };
-    const url = "https://api-mainnet.magiceden.io/rpc/getGlobalActivitiesByQuery?q=" + encodeURIComponent(JSON.stringify(q));
-    const response = await fetch(url, { headers:{accept:"application/json"}, signal:AbortSignal.timeout(12000) });
-    const raw = await response.text();
-    let body; try { body=JSON.parse(raw); } catch (_) { body={raw:raw.slice(0,1500)}; }
-    const rows=asArray(body);
-    res.status(response.status).json({
-      ok:response.ok, status:response.status, symbol, count:rows.length,
+    // The old /rpc/getGlobalActivitiesByQuery endpoint is deprecated.
+    // Use the currently documented public Solana collection-activities endpoint instead.
+    const data = await me("/collections/" + encodeURIComponent(symbol) + "/activities?offset=0&limit=100", 0);
+    const rows = asArray(data);
+    res.json({
+      ok:true, status:200, symbol, count:rows.length,
       sample:rows.slice(0,10).map(x=>({
-        txType:x.txType, txName:x.txName, price:x.price, amount:x.amount,
-        blockTime:x.blockTime, transaction_id:x.transaction_id,
-        mint:x.mint, title:x.mintObject?.title, image:x.mintObject?.img,
-        buyer:x.buyer_address, seller:x.seller_address, collection_symbol:x.collection_symbol
+        type:x.type, price:x.price, blockTime:x.blockTime, signature:x.signature,
+        tokenMint:x.tokenMint, buyer:x.buyer, seller:x.seller,
+        collectionSymbol:x.collectionSymbol
       })),
-      error:response.ok?null:(typeof body==="string"?body:JSON.stringify(body).slice(0,1200))
+      endpoint:"/v2/collections/{symbol}/activities",
+      note:"This is collection history, not a marketplace-wide global feed."
     });
-  } catch(e) { res.status(502).json({ok:false,error:e.message}); }
+  } catch(e) {
+    res.status(502).json({ok:false,status:502,symbol,count:0,sample:[],error:e.message});
+  }
 });
 
 app.get("/api/sales",(_req,res)=>{
