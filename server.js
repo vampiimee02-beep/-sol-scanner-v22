@@ -277,6 +277,29 @@ connectLiveFeed();
 setTimeout(backfillTodaySales, 15000);
 setInterval(backfillTodaySales, 20 * 60 * 1000);
 
+app.get("/api/legacy-probe", async (req,res) => {
+  const symbol = String(req.query.symbol || "space_runners").replace(/[^a-zA-Z0-9_-]/g, "").slice(0,80);
+  if (!symbol) return res.status(400).json({error:"A collection symbol is required"});
+  try {
+    const q = { "$match": { "collection_symbol": symbol }, "$sort": { "blockTime": -1, "createdAt": -1 }, "$skip": 0, "$limit": 10 };
+    const url = "https://api-mainnet.magiceden.io/rpc/getGlobalActivitiesByQuery?q=" + encodeURIComponent(JSON.stringify(q));
+    const response = await fetch(url, { headers:{accept:"application/json"}, signal:AbortSignal.timeout(12000) });
+    const raw = await response.text();
+    let body; try { body=JSON.parse(raw); } catch (_) { body={raw:raw.slice(0,1500)}; }
+    const rows=asArray(body);
+    res.status(response.status).json({
+      ok:response.ok, status:response.status, symbol, count:rows.length,
+      sample:rows.slice(0,10).map(x=>({
+        txType:x.txType, txName:x.txName, price:x.price, amount:x.amount,
+        blockTime:x.blockTime, transaction_id:x.transaction_id,
+        mint:x.mint, title:x.mintObject?.title, image:x.mintObject?.img,
+        buyer:x.buyer_address, seller:x.seller_address, collection_symbol:x.collection_symbol
+      })),
+      error:response.ok?null:(typeof body==="string"?body:JSON.stringify(body).slice(0,1200))
+    });
+  } catch(e) { res.status(502).json({ok:false,error:e.message}); }
+});
+
 app.get("/api/sales",(_req,res)=>{
  const items=[...globalSales.values()].sort((a,b)=>Number(b.blockTime||0)-Number(a.blockTime||0));
  res.json({items,scanStatus:liveState.connected?"live":"reconnecting",scanRunning:liveState.connected,
